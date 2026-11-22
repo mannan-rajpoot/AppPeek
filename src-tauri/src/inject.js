@@ -776,8 +776,10 @@
   /* ── 5. in-app error reporting ── */
   var lastErrKey = "";
   var lastErrAt = 0;
+  var errSeq = 0;
   function reportError(payload) {
     if (!payload || !payload.message) return;
+    errSeq++;
     var key =
       (payload.name || "") +
       "|" +
@@ -846,7 +848,51 @@
   addEventListener(
     "error",
     function (ev) {
-      if (ev.target && ev.target !== window && ev.target.nodeName) return;
+      var tg = ev.target;
+      if (tg && tg !== window && tg.nodeName === "SCRIPT" && tg.src) {
+        /* the app bundle failed to build/load: ask Metro why, so the error screen can say it */
+        var url = tg.src;
+        var fail = function (msg) {
+          reportError({
+            name: "Bundle error",
+            message: msg,
+            file: "",
+            line: 0,
+            column: 0,
+            source: "metro",
+          });
+        };
+        try {
+          fetch(url)
+            .then(function (r) {
+              return r.text();
+            })
+            .then(function (t) {
+              var m = "";
+              try {
+                var j = JSON.parse(t);
+                m =
+                  (j &&
+                    (j.message ||
+                      (j.errors && j.errors[0] && j.errors[0].description))) ||
+                  "";
+              } catch (e) {}
+              fail(
+                String(m || t || "The app bundle could not be loaded.").slice(
+                  0,
+                  800,
+                ),
+              );
+            })
+            .catch(function () {
+              fail("The app bundle could not be loaded.");
+            });
+        } catch (e) {
+          fail("The app bundle could not be loaded.");
+        }
+        return;
+      }
+      if (tg && tg !== window && tg.nodeName) return;
       reportError(fromErrorEvent(ev));
     },
     true,
@@ -891,15 +937,79 @@
   setTimeout(scanMetroErrorPage, 600);
   setTimeout(scanMetroErrorPage, 2000);
 
+  /* ── 5b. Fast Refresh awareness (read-only). Metro's HMR socket tells us when a save has been applied.
+        Without this, an error overlay raised by a bad save stayed up after the fix, even though Fast
+        Refresh had already repainted the app. We only peek at the message type (the start of the frame),
+        never parse the module code, and never touch the socket's own handlers. ── */
+  var hmrTimer = 0;
+  function onHmr(data) {
+    if (typeof data !== "string" || data.charCodeAt(0) !== 123) return;
+    var head = data.slice(0, 40);
+    if (head.indexOf('"update-done"') > 0) {
+      var seq = errSeq;
+      clearTimeout(hmrTimer);
+      /* React Refresh re-renders ~30 ms after update-done; a render error would bump errSeq by then. */
+      hmrTimer = setTimeout(function () {
+        if (errSeq !== seq) return;
+        lastTheme = ""; /* let the next sample report the colour again */
+        post({ type: "mobilelab:recovered" });
+        sampleTheme();
+      }, 160);
+    } else if (head.indexOf('"error"') > 0) {
+      setTimeout(scanMetroErrorPage, 120);
+      setTimeout(scanMetroErrorPage, 600);
+    }
+  }
+  try {
+    var NativeWS = window.WebSocket;
+    if (NativeWS && typeof Proxy === "function") {
+      window.WebSocket = new Proxy(NativeWS, {
+        construct: function (target, args) {
+          var ws = Reflect.construct(target, args);
+          try {
+            if (String(args[0]).indexOf("/hot") > -1)
+              ws.addEventListener("message", function (e) {
+                onHmr(e.data);
+              });
+          } catch (e) {}
+          return ws;
+        },
+      });
+    }
+  } catch (e) {}
+
   /* ── first-paint gate: AppPeek keeps its loading cover until the app's own text is final, so you
         never see the fallback font swap to the custom font (useFonts / expo-font) on screen. We wait for
         document.fonts to be idle and for the DOM to stop gaining nodes. Only childList/characterData are
         watched, so a running animation can never hold the gate open. ── */
   var gateSent = false;
   var gateTimer = 0;
+  /* The app is "there" once its root has real content. Before that the page is an empty shell waiting
+     for Metro's first bundle (can take 10 s+ on a cold start), and an empty page is NOT a painted app. */
+  var gateStart = Date.now();
+  function appReady() {
+    var r = document.getElementById("root");
+    if (r) return r.childNodes.length > 0;
+    var b = document.body;
+    if (!b) return false;
+    for (var i = 0; i < b.children.length; i++) {
+      var t = b.children[i].tagName;
+      if (t === "SCRIPT" || t === "NOSCRIPT" || t === "STYLE" || t === "LINK")
+        continue;
+      if (b.children[i].childNodes.length > 0) return true;
+    }
+    return false;
+  }
   function gateCheck() {
     gateTimer = 0;
     if (gateSent) return;
+    if (!appReady() && Date.now() - gateStart < 120000) {
+      gateTimer = setTimeout(
+        gateCheck,
+        120,
+      ); /* keep the loading cover up while the bundle builds */
+      return;
+    }
     var f = document.fonts;
     if (f && f.status === "loading") return; /* "loadingdone" re-arms us */
     gateSent = true;

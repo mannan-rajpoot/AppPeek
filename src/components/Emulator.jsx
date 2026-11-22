@@ -372,6 +372,9 @@ export function PreviewViewport({
       } else if (d.type === "mobilelab:painted") {
         setLoading(false);
         setAppError(null);
+      } else if (d.type === "mobilelab:recovered") {
+        // Fast Refresh applied a save without a new error: drop the stale error screen.
+        setAppError((cur) => (cur ? null : cur));
       } else if (d.type === "mobilelab:theme") onTone?.(!!d.dark);
       else if (d.type === "mobilelab:focus")
         setFocus({
@@ -451,7 +454,7 @@ export function PreviewViewport({
   useEffect(() => {
     setLoading(live);
     if (!live) return;
-    const t = setTimeout(() => setLoading(false), 12000);
+    const t = setTimeout(() => setLoading(false), 90000);
     return () => clearTimeout(t);
   }, [live, server.url]);
 
