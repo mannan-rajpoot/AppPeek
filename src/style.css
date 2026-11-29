@@ -689,22 +689,61 @@ button:disabled {
   top: 0;
   left: 0;
   transform-origin: top left;
-  /* Dark titanium / space-black bezel — no bright silver rim */
+  /* Graphite titanium band. Colours are bounded (finish tints it by 30% at most) and never
+     depend on the app's theme, so the hardware looks identical with white or black UI. */
   background: linear-gradient(
     160deg,
-    color-mix(in srgb, var(--f1) 35%, #2a2a2c) 0%,
-    color-mix(in srgb, var(--f2) 40%, #1a1a1c) 42%,
-    color-mix(in srgb, var(--f3) 45%, #0c0c0e) 100%
+    color-mix(in srgb, var(--f1) 30%, #62656b) 0%,
+    color-mix(in srgb, var(--f2) 30%, #3b3d42) 38%,
+    color-mix(in srgb, var(--f3) 30%, #26282c) 72%,
+    color-mix(in srgb, var(--f3) 30%, #34363b) 100%
   );
   border-radius: var(--fr);
-  /* Outer edge: thin dark ring + soft specular, then deep drop shadow like Simulator */
+  /* Outer edge only (highlights live in ::before so every override keeps them) */
   box-shadow:
-    0 0 0 1px rgba(0, 0, 0, 0.75),
-    inset 0 1px 0 rgba(255, 255, 255, 0.12),
-    inset 0 -1px 0 rgba(0, 0, 0, 0.45),
-    0 1px 2px rgba(0, 0, 0, 0.2),
-    0 18px 40px -12px rgba(0, 0, 0, 0.55),
-    0 40px 72px -28px rgba(0, 0, 0, 0.4);
+    0 0 0 1px rgba(0, 0, 0, 0.5),
+    0 1px 2px rgba(0, 0, 0, 0.18),
+    0 16px 34px -14px rgba(0, 0, 0, 0.5);
+}
+/* Thin specular rim: bright where light hits (top-left, bottom-right), soft elsewhere.
+   Static, one pseudo-element, no animation. */
+.device::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1.5px;
+  background: linear-gradient(
+    160deg,
+    rgba(255, 255, 255, 0.6) 0%,
+    rgba(255, 255, 255, 0.14) 26%,
+    rgba(255, 255, 255, 0.06) 62%,
+    rgba(255, 255, 255, 0.34) 100%
+  );
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#000 0 0) content-box exclude,
+    linear-gradient(#000 0 0);
+  pointer-events: none;
+}
+/* Bezel lip ABOVE the screen. The preview iframe is its own compositor layer; at fractional
+   scales its outermost edge pixels (white page canvas, drawn in tiles) leak past the rounded
+   clip as thin light lines. This black ring sits on top of the screen edge (2px outside to
+   1px inside), so nothing from the app layer can show there, in light or dark mode. */
+.device::after {
+  content: "";
+  position: absolute;
+  left: calc(var(--bl) - 2px);
+  top: calc(var(--bt) - 2px);
+  width: calc(var(--sw) + 4px);
+  height: calc(var(--sh) + 4px);
+  box-sizing: border-box;
+  border: 3px solid #000;
+  border-radius: calc(var(--sr) + 2px);
+  pointer-events: none;
 }
 .portrait {
   animation: turn-p 0.32s ease backwards;
@@ -731,7 +770,7 @@ button:disabled {
   inset: var(--band);
   border-radius: calc(var(--fr) - var(--band));
   background: #050505;
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.85);
+  box-shadow: 0 0 0 1px #000;
 }
 .screen {
   position: absolute;
@@ -743,7 +782,15 @@ button:disabled {
   overflow: hidden;
   /* Near-black so dark apps don’t show a white halo at the rounded corners */
   background: #000;
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.9);
+  box-shadow: 0 0 0 1px #000;
+  /* Fill the gap between screen and bezel edge with black that follows the screen's own
+     corner curve, so no metal can show as a thin light arc at the corners. */
+  box-shadow: 0 0 0
+    max(
+      1px,
+      calc(min(var(--bl), var(--br), var(--bt), var(--bb)) - var(--band))
+    )
+    #000;
   isolation: isolate;
   contain: layout paint;
 }
@@ -922,13 +969,13 @@ button:disabled {
   position: absolute;
   background: linear-gradient(
     90deg,
-    color-mix(in srgb, var(--f1) 40%, #3a3a3c),
-    color-mix(in srgb, var(--f2) 45%, #222224) 55%,
-    color-mix(in srgb, var(--f3) 50%, #101012)
+    color-mix(in srgb, var(--f1) 30%, #5a5d63),
+    color-mix(in srgb, var(--f2) 30%, #3b3d42) 55%,
+    color-mix(in srgb, var(--f3) 30%, #26282c)
   );
   box-shadow:
-    0 0 0 0.5px rgba(0, 0, 0, 0.7),
-    inset 0 0 0 0.5px rgba(255, 255, 255, 0.08);
+    0 0 0 0.5px rgba(0, 0, 0, 0.6),
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.16);
 }
 .edge-left {
   left: -3px;
@@ -1182,8 +1229,8 @@ button:disabled {
 /* ───────── Phase 4: low-spec mode (one simulator = weaker computer) ───────── */
 .low-spec .device {
   box-shadow:
-    0 0 0 1px rgba(0, 0, 0, 0.75),
-    0 18px 40px -12px rgba(0, 0, 0, 0.45);
+    0 0 0 1px rgba(0, 0, 0, 0.5),
+    0 12px 24px -12px rgba(0, 0, 0, 0.4);
 }
 .low-spec .portrait,
 .low-spec .landscape {
@@ -1253,7 +1300,7 @@ html.is-floating #root {
 }
 .is-floating .device {
   box-shadow:
-    0 0 0 1px rgba(0, 0, 0, 0.45),
+    0 0 0 1px rgba(0, 0, 0, 0.5),
     0 8px 18px -6px rgba(0, 0, 0, 0.5);
 }
 .is-floating .portrait,
@@ -3325,8 +3372,7 @@ body:has(.emulator.is-fullscreen) .titlebar {
 .device-card-art .device {
   animation: none;
   box-shadow:
-    0 0 0 2px rgba(18, 18, 20, 0.92),
-    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    0 0 0 1px rgba(0, 0, 0, 0.5),
     0 26px 38px -20px rgba(0, 0, 0, 0.5),
     0 10px 18px -12px rgba(0, 0, 0, 0.35);
 }
@@ -3516,25 +3562,7 @@ html.is-recording .inspect {
   font-size: 11px;
 }
 
-/* ───────── Black UI: bezel blends into the screen (no grey ring) ───────── */
-.device:has(.screen.tone-dark) {
-  background: linear-gradient(160deg, #0d0d0f 0%, #070708 50%, #030304 100%);
-  box-shadow:
-    0 0 0 1px rgba(0, 0, 0, 0.9),
-    inset 0 0 0 1px rgba(0, 0, 0, 0.6),
-    0 1px 2px rgba(0, 0, 0, 0.2),
-    0 18px 40px -12px rgba(0, 0, 0, 0.55),
-    0 40px 72px -28px rgba(0, 0, 0, 0.4);
-}
-.device:has(.screen.tone-dark) .glass {
-  background: #000;
-  box-shadow: 0 0 0 1px #000;
-}
-.device:has(.screen.tone-dark) .side-btn {
-  background: #101012;
-  box-shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.9);
-}
-
+/* ───────── Black UI: hardware is NOT restyled; only the screen edge is cleaned ───────── */
 /* Black UI: kill the light hairline at the screen edge (iframe is white-backed and
    anti-aliases against the clipped rounded edge, especially at fractional scales) */
 .screen.tone-dark .preview-frame,
