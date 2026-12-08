@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { createCursor } from "./recCursor.js";
 
 // ─────────────────────────────────────────────────────────────
@@ -7,33 +8,28 @@ import { createCursor } from "./recCursor.js";
 //  canvas: white background + soft shadow + the phone with rounded corners. The canvas is what gets
 //  encoded, so the video always has the final "showcase" look at the chosen resolution.
 //  Nothing here touches the Expo app or your components.
+//
+//  Windows: the native engine (src-tauri/src/recorder.rs) records instead: Windows Graphics Capture + a dedicated
+//  Rust capture/encode pipeline + Media Foundation H.264 (Quick Sync when available). The look is identical: this
+//  file still builds the white background, shadow and rounded corners and the native engine uses them as-is.
+//  If the native engine is not available (or fails to start) the browser recorder below runs exactly as before.
 // ─────────────────────────────────────────────────────────────
 
+// Recording settings are automatic and cannot be changed: the look is fixed (white background + soft shadow, rounded
+// corners, macOS cursor, sharp text) and the resolution / frame rate are chosen for this PC (see chooseAuto).
 export const REC_DEFAULTS = {
-  size: "auto",
+  size: 720,
   aspect: "1:1",
-  fps: 60,
+  fps: 30,
   bg: true,
   sharp: true, // enlarge the phone to the biggest size that fits while recording, then restore it
   cursor: true, // draw a smooth macOS-style cursor into the video (the system cursor is left out)
 };
-const REC_KEY = "mobilelab.rec";
 export function readRec() {
-  try {
-    return {
-      ...REC_DEFAULTS,
-      ...(JSON.parse(localStorage.getItem(REC_KEY) || "{}") || {}),
-    };
-  } catch {
-    return REC_DEFAULTS;
-  }
+  return REC_DEFAULTS;
 }
-export function writeRec(v) {
-  try {
-    localStorage.setItem(REC_KEY, JSON.stringify(v));
-  } catch {
-    /* options are a convenience only */
-  }
+export function writeRec() {
+  /* settings are automatic: nothing to save */
 }
 
 export const SIZE_OPTIONS = [
@@ -111,8 +107,9 @@ export function planFps(cfg) {
 }
 
 // Output canvas for the chosen options. Returns null when "Auto" needs the captured size first.
-function sizing(cfg, frameW, frameH, srcScale) {
-  const { capLong } = hw();
+function sizing(cfg, frameW, frameH, srcScale, native = false) {
+  // The native engine never lowers the resolution by itself: if the PC cannot keep up it says so instead.
+  const capLong = native ? 4320 : hw().capLong;
   if (cfg.size === "native")
     return { W: NATIVE.W, H: NATIVE.H, bg: true, pad: NATIVE.pad };
   const auto = cfg.size === "auto";
@@ -151,13 +148,149 @@ export function targetK(cfg, frameW, frameH) {
 
 // Resolution / frame-rate / bitrate for this recording. "Auto" matches the real pixels that are
 // on screen (never blows a small capture up).
-export function makePlan(cfg, frameW, frameH, srcScale) {
-  const fps = planFps(cfg);
-  const z = sizing(cfg, frameW, frameH, srcScale);
+export function makePlan(cfg, frameW, frameH, srcScale, native = false, fpsOverride = 0) {
+  // The native engine has no memory-based 30 fps cap: it records what was asked and reports honestly.
+  const fps = fpsOverride
+    ? fpsOverride
+    : native
+    ? [24, 30, 60].includes(Number(cfg.fps))
+      ? Number(cfg.fps)
+      : 30
+    : planFps(cfg);
+  const z = sizing(cfg, frameW, frameH, srcScale, native);
   // ~0.3 bits per pixel per frame keeps thin text strokes free of H.264 blur (37 Mbps at 1080×1920@60).
-  const bps = Math.round(Math.min(60e6, Math.max(8e6, z.W * z.H * fps * 0.3)));
+  const bps = native
+    ? nativeBitrate(z.W, z.H, fps)
+    : Math.round(Math.min(60e6, Math.max(8e6, z.W * z.H * fps * 0.3)));
   return { ...z, fps, bps };
 }
+
+// Native engine target bitrate: 15–25 Mbps for up to 1080×1920-class output (peak-constrained VBR), more for larger.
+function nativeBitrate(W, H, fps) {
+  const px = W * H;
+  return Math.round(
+    px <= 2.3e6
+      ? Math.min(25e6, Math.max(6e6, px * fps * 0.25)) // 1080p60 ≈ 15–25 Mbps; small outputs need less
+      : Math.min(60e6, px * fps * 0.1),
+  );
+}
+
+// ───────── native engine helpers ─────────
+let probeP = null;
+export function nativeProbe() {
+  if (!probeP) {
+    probeP = (
+      window.__TAURI_INTERNALS__
+        ? invoke("rec_native_probe")
+        : Promise.resolve({ available: false })
+    ).catch(() => ({ available: false }));
+  }
+  return probeP;
+}
+
+// The phone's rectangle in real window pixels (what the capture sees).
+function domRect(el) {
+  const r = el.getBoundingClientRect();
+  const d = window.devicePixelRatio || 1;
+  const x = Math.round(r.left * d);
+  const y = Math.round(r.top * d);
+  const w = Math.round(r.width * d);
+  const h = Math.round(r.height * d);
+  return w < 2 || h < 2 ? null : { x, y, w, h };
+}
+
+// Binary payload for the native engine: 13 little-endian int32 (W,H,fps,bitrate, dx,dy,dw,dh, crop x,y,w,h, nameLen),
+// the name, the background (W×H RGBA: white + soft shadow, built by buildLayout) and the rounded-corner mask (dw×dh).
+function packLayout(L, plan, r, name) {
+  const { W, H } = plan;
+  const nb = new TextEncoder().encode(name || "");
+  const hdr = 13 * 4;
+  const buf = new Uint8Array(hdr + nb.length + W * H * 4 + L.dw * L.dh);
+  const dv = new DataView(buf.buffer);
+  [W, H, plan.fps, plan.bps, L.dx, L.dy, L.dw, L.dh, r.x, r.y, r.w, r.h, nb.length].forEach(
+    (v, i) => dv.setInt32(i * 4, v, true),
+  );
+  buf.set(nb, hdr);
+  const bg = L.bg.getContext("2d").getImageData(0, 0, W, H).data;
+  buf.set(bg, hdr + nb.length);
+  const mc = document.createElement("canvas");
+  mc.width = L.dw;
+  mc.height = L.dh;
+  const mx = mc.getContext("2d");
+  mx.translate(-L.dx, -L.dy);
+  mx.fillStyle = "#fff";
+  mx.fill(L.clip);
+  const md = mx.getImageData(0, 0, L.dw, L.dh).data;
+  const mo = hdr + nb.length + W * H * 4;
+  for (let i = 0; i < L.dw * L.dh; i++) buf[mo + i] = md[i * 4 + 3];
+  return buf;
+}
+
+const mmss = (sec) =>
+  `${String(Math.floor(sec / 60)).padStart(2, "0")}:${String(Math.floor(sec % 60)).padStart(2, "0")}`;
+
+// ───────── plain-language messages ─────────
+// Technical details go to the console, never to the user.
+function plainError(e) {
+  const t = String(e || "").toLowerCase();
+  console.warn("[AppPeek] recording error:", e);
+  if (t.includes("not supported") || t.includes("graphics capture"))
+    return "This version of Windows cannot capture the window. Please update Windows 10 to version 1903 or newer.";
+  if (t.includes("no frames") || t.includes("minimi"))
+    return "The AppPeek window is hidden or minimised. Show it and try again.";
+  if (t.includes("access is denied") || t.includes("cannot create"))
+    return "Windows blocked saving the video. Allow AppPeek in Windows Security > Ransomware protection > Controlled folder access.";
+  if (t.includes("encoder"))
+    return "The video encoder could not start. Close other video apps and try again.";
+  return "Recording failed. Please try again.";
+}
+
+// The message shown after a native recording: what happened, in short lines.
+function reportText(rep, adjust, cursorNote, rung) {
+  const i = rep.inspect;
+  const w = i ? i.width : rep.width;
+  const h = i ? i.height : rep.height;
+  const mbps = i ? ` · ${(i.bitrate / 1e6).toFixed(1)} Mbps` : "";
+  const lines = [];
+  if (adjust) lines.push(adjust);
+  if (rep.sustained) {
+    lines.push(`✓ Saved: ${rep.name}`);
+    lines.push(`${w}×${h} · ${rep.fpsTarget} fps · ${mmss(rep.duration)}${mbps}`);
+    lines.push("Smooth: no frames were lost.");
+  } else {
+    lines.push(`⚠ Saved, but the video is choppy: ${rep.name}`);
+    lines.push(`${w}×${h} · ${mmss(rep.duration)}${mbps}`);
+    lines.push(
+      `This PC could only record about ${Math.round(rep.avgFps)} of ${rep.fpsTarget} frames per second.`,
+    );
+    const ms = (rep.convertMs || 0) + (rep.encodeMs || 0);
+    if (ms > 0)
+      lines.push(
+        `Each frame took about ${ms.toFixed(0)} ms (preparing ${(rep.convertMs || 0).toFixed(0)} + encoding ${(rep.encodeMs || 0).toFixed(0)}); it must be under ${(1000 / rep.fpsTarget).toFixed(0)} ms.`,
+      );
+    lines.push(
+      rung > 0
+        ? "AppPeek will use a lighter setting for the next recording. Closing other apps also helps."
+        : "Close other apps and try again.",
+    );
+  }
+  lines.push(
+    rep.hardware
+      ? `Encoder: ${rep.encoder} (fast, uses the graphics chip)`
+      : "Encoder: software (slow on older PCs)",
+  );
+  const hwNote = rep.notes?.find((n) => /hardware/i.test(n));
+  if (!rep.hardware && hwNote)
+    lines.push(
+      /0x8007007E/i.test(hwNote)
+        ? "Tip: the Intel graphics driver on this PC is missing its video encoder file. Reinstalling the Intel graphics driver can make recording much faster."
+        : "A hardware video encoder was found but could not start, so the slower software encoder was used.",
+    );
+  lines.push(`Folder: ${rep.path}`);
+  if (cursorNote) lines.push(cursorNote.replace(/^ · /, ""));
+  return lines.join("\n");
+}
+
 
 // Wait until the page has really re-laid-out and re-painted (e.g. after the phone was enlarged).
 const settle = (ms = 450) =>
@@ -325,6 +458,91 @@ const sizeLabel = (n) =>
         ? "1080p Full HD"
         : `${n}p`;
 
+
+// Can this PC encode W×H at fps with headroom? Tested once per size and remembered for this session.
+const speedCache = new Map();
+async function canEncode(W, H, fps) {
+  const k = `${W}x${H}@${fps}`;
+  if (!speedCache.has(k)) {
+    let ok = true; // if the test itself cannot run, just try
+    try {
+      ok = !!(await invoke("rec_native_bench", { w: W, h: H, fps })).ok;
+    } catch {
+      /* keep true */
+    }
+    speedCache.set(k, ok);
+  }
+  return speedCache.get(k);
+}
+
+// ───────── automatic settings ─────────
+// Steps from lightest to heaviest: [picture size, frames per second]. Default: 720p · 30 fps.
+const RUNGS = [
+  [480, 24],
+  [540, 24],
+  [540, 30],
+  [720, 24],
+  [720, 30],
+  [720, 60],
+  [1080, 30],
+  [1080, 60],
+];
+const DEFAULT_RUNG = 4;
+const AUTO_KEY = "mobilelab.recauto.v2";
+const readAuto = () => {
+  try {
+    const r = JSON.parse(localStorage.getItem(AUTO_KEY) || "null")?.rung;
+    return Number.isInteger(r) && r >= 0 && r < RUNGS.length ? r : null;
+  } catch {
+    return null;
+  }
+};
+const writeAuto = (rung) => {
+  try {
+    localStorage.setItem(AUTO_KEY, JSON.stringify({ rung }));
+  } catch {
+    /* remembered only as a convenience */
+  }
+};
+// A recording that still came out choppy: use one lighter step from now on.
+function demoteAuto() {
+  const r = readAuto();
+  if (r !== null) writeAuto(Math.max(0, r - 1));
+}
+
+let autoP = null;
+// Tests this PC once (about a second per step), remembers the answer, and returns the best setting it can keep smooth.
+export function chooseAuto(cfg = REC_DEFAULTS) {
+  const stored = readAuto();
+  if (stored !== null) return Promise.resolve(RUNGS[stored].concat(stored));
+  if (!autoP) {
+    autoP = (async () => {
+      if (!(await nativeProbe()).available) return RUNGS[DEFAULT_RUNG].concat(DEFAULT_RUNG);
+      const ok = async (i) => {
+        const z = sizing({ ...cfg, size: RUNGS[i][0] }, 430, 932, null, true);
+        return canEncode(z.W, z.H, RUNGS[i][1]);
+      };
+      let i = DEFAULT_RUNG;
+      if (await ok(i)) {
+        while (i + 1 < RUNGS.length && (await ok(i + 1))) i++;
+      } else {
+        i--;
+        while (i > 0 && !(await ok(i))) i--;
+      }
+      writeAuto(i);
+      return RUNGS[i].concat(i);
+    })().finally(() => (autoP = null));
+  }
+  return autoP;
+}
+
+// Native engine: encodes synthetic frames through the real H.264 encoder and checks it has headroom over `fps`.
+async function benchNative(cfg, size, fps) {
+  const z = sizing({ ...cfg, size }, 430, 932, 1, true);
+  const r = await invoke("rec_native_bench", { w: z.W, h: z.H, fps });
+  return !!r?.ok;
+}
+
 async function benchOne(cfg, size, fps, ms = 1500) {
   const NOM = { w: 430, h: 932, r: 55 }; // a typical phone frame
   const z = sizing({ ...cfg, size }, NOM.w, NOM.h, 1);
@@ -460,8 +678,9 @@ function tuneCap(cfg, size) {
 export async function autoTune(onStep) {
   const cfg = readRec();
   const low = lowMemory();
+  const native = !!(await nativeProbe()).available;
   const ladder = TUNE_LADDER.filter(
-    ([size, fps]) => (!low || fps === 30) && tuneCap(cfg, size),
+    ([size, fps]) => (native || !low || fps === 30) && tuneCap(cfg, size),
   );
   const list = ladder.length ? ladder : [[720, 30]];
   let pick = list[list.length - 1];
@@ -471,7 +690,12 @@ export async function autoTune(onStep) {
     await settle(120);
     let ok = false;
     try {
-      ok = i === list.length - 1 ? true : await benchOne(cfg, size, fps);
+      ok =
+        i === list.length - 1
+          ? true
+          : native
+            ? await benchNative(cfg, size, fps)
+            : await benchOne(cfg, size, fps);
     } catch {
       ok = false;
     }
@@ -489,6 +713,10 @@ export async function autoTune(onStep) {
 // prepare() (optional) runs before capture starts: it may enlarge the phone for a sharper video and
 // returns a function that puts everything back, called when the recording ends or is cancelled.
 export function useRecorder({ getTarget, prepare }) {
+  useEffect(() => {
+    const t = setTimeout(() => chooseAuto().catch(() => {}), 4000);
+    return () => clearTimeout(t);
+  }, []);
   const targetRef = useRef(getTarget);
   targetRef.current = getTarget;
   const prepareRef = useRef(prepare);
@@ -506,14 +734,14 @@ export function useRecorder({ getTarget, prepare }) {
     setStateRaw(s);
   }, []);
   const say = useCallback(
-    (kind, text) => setToast({ kind, text, id: Date.now() }),
+    (kind, text, ms) => setToast({ kind, text, ms, id: Date.now() }),
     [],
   );
   useEffect(() => {
     if (!toast) return;
     const t = setTimeout(
       () => setToast(null),
-      toast.kind === "bad" ? 9000 : 6500,
+      toast.ms || (toast.kind === "bad" ? 9000 : 6500),
     );
     return () => clearTimeout(t);
   }, [toast]);
@@ -525,6 +753,11 @@ export function useRecorder({ getTarget, prepare }) {
     S.current = null;
     cancelAnimationFrame(s.raf);
     clearInterval(s.timer);
+    clearInterval(s.statTimer);
+    if (s.native && !s.nativeDone) {
+      s.nativeDone = true; // cancelled before it was saved: the engine discards the partial file
+      invoke("rec_native_cancel").catch(() => {});
+    }
     try {
       s.restore?.(); // put the phone size back
     } catch {
@@ -558,6 +791,10 @@ export function useRecorder({ getTarget, prepare }) {
     if (st !== "recording") return Promise.resolve();
     setState("saving");
     cancelAnimationFrame(s.raf);
+    if (s.native) {
+      clearInterval(s.statTimer);
+      return s.nativeStop();
+    }
     return new Promise((resolve) => {
       s.resolveStop = resolve;
       try {
@@ -580,9 +817,11 @@ export function useRecorder({ getTarget, prepare }) {
       say("bad", "Screen capture is not available in this window.");
       return;
     }
-    const cfg = readRec();
+    const base = readRec();
+    let cfg = base;
     const s = { cancelled: false };
     S.current = s;
+    setToast(null); // an old message must never be on screen while we film
     setState("starting");
     const fail = (msg) => {
       teardown();
@@ -592,6 +831,15 @@ export function useRecorder({ getTarget, prepare }) {
     const gone = () => S.current !== s;
 
     try {
+      // Settings are automatic: the best this PC can keep smooth (default 720p · 30 fps)
+      const [aSize, aFps, aRung] = await chooseAuto(base);
+      if (gone()) return;
+      cfg = { ...base, size: aSize, fps: aFps };
+      const autoNote =
+        aRung < DEFAULT_RUNG
+          ? `This PC is slow, so AppPeek chose a lighter setting (${aSize}×${aSize} · ${aFps} fps).`
+          : "";
+
       // 0 ─ sharp mode: make the phone as large as the window allows (restored when we finish)
       if (cfg.sharp !== false && prepareRef.current) {
         try {
@@ -607,6 +855,114 @@ export function useRecorder({ getTarget, prepare }) {
           return;
         }
       }
+
+      // 0b ─ native engine (Windows). Captures this window with Windows Graphics Capture, composites with the same
+      // background/shadow/corners and encodes with Media Foundation. No screen picker, no browser encoder.
+      // Anything unexpected before the recording starts returns false and the browser recorder below takes over.
+      const tryNative = async () => {
+        if (cfg.bg === false && cfg.size !== "native") return false; // transparent WebM stays on the browser path
+        if (!(await nativeProbe()).available) return false;
+        const tg = targetRef.current?.();
+        const r = tg?.el && domRect(tg.el);
+        if (!r) return false;
+        const plan = makePlan(cfg, tg.frameW, tg.frameH, r.w / tg.frameW, true);
+        const adjust = autoNote;
+        let L = buildLayout(plan.W, plan.H, tg.frameW, tg.frameH, tg.radius, true, { sw: r.w, sh: r.h }, plan.pad);
+        const name = `AppPeek-${(tg.name || "iPhone").replace(/\s+/g, "-")}-${stamp()}`;
+        let info;
+        try {
+          info = await invoke("rec_native_prepare", packLayout(L, plan, r, name));
+        } catch (e) {
+          console.warn("[AppPeek] native recorder unavailable, using the browser recorder:", e);
+          return false;
+        }
+        s.native = true;
+        if (s.cancelled || gone()) {
+          teardown();
+          setState("idle");
+          return true;
+        }
+        if (cfg.cursor !== false) {
+          const cur = createCursor(() => targetRef.current?.());
+          const hidden = await cur.ready;
+          if (hidden || info.cursorExcluded) {
+            cur.enable();
+            s.cursor = cur;
+          } else {
+            cur.stop();
+            s.cursorNote = "Note: the mouse pointer may be visible. Restart AppPeek once to fix this.";
+          }
+          if (gone()) {
+            cur.stop();
+            return true;
+          }
+        }
+
+        // 3-2-1, so you can get ready
+        setState("countdown");
+        for (let n = 3; n > 0; n--) {
+          setCount(n);
+          await new Promise((res) => setTimeout(res, 1000));
+          if (gone()) return true;
+        }
+        try {
+          await invoke("rec_native_begin");
+        } catch (e) {
+          teardown();
+          setState("idle");
+          say("bad", plainError(e));
+          return true;
+        }
+
+        s.nativeStop = async () => {
+          let rep = null;
+          let error = "";
+          try {
+            rep = await invoke("rec_native_stop");
+          } catch (e) {
+            error = String(e);
+          }
+          s.nativeDone = true;
+          const note = s.cursorNote;
+          teardown();
+          if (rep && !rep.sustained) demoteAuto();
+          if (rep) say(rep.sustained ? "ok" : "bad", reportText(rep, adjust, note, aRung), 30000);
+          else say("bad", plainError(error));
+          setState("idle");
+        };
+        s.t0 = performance.now();
+        setElapsed(0);
+        setState("recording");
+        document.documentElement.classList.add("is-recording");
+        s.timer = setInterval(() => {
+          const e = (performance.now() - s.t0) / 1000;
+          setElapsed(e);
+          if (e >= MAX_SECONDS) stopRef.current();
+        }, 250);
+        // Nothing is ever shown on screen while recording (it would be filmed). Problems are explained in the final message.
+        // keep the engine's crop in step with the phone (window moved, zoomed, rotated)
+        let lastKey = `${r.x},${r.y},${r.w},${r.h}`;
+        const pump = () => {
+          s.raf = requestAnimationFrame(pump);
+          const t = targetRef.current?.();
+          const rr = t?.el && domRect(t.el);
+          if (!rr) return;
+          if (L.fw !== t.frameW || L.fh !== t.frameH) {
+            L = buildLayout(plan.W, plan.H, t.frameW, t.frameH, t.radius, true, { sw: rr.w, sh: rr.h }, plan.pad);
+            lastKey = `${rr.x},${rr.y},${rr.w},${rr.h}`;
+            invoke("rec_native_layout", packLayout(L, plan, rr, "")).catch(() => {});
+            return;
+          }
+          const key = `${rr.x},${rr.y},${rr.w},${rr.h}`;
+          if (key !== lastKey) {
+            lastKey = key;
+            invoke("rec_native_rect", { rect: rr }).catch(() => {});
+          }
+        };
+        s.raf = requestAnimationFrame(pump);
+        return true;
+      };
+      if (await tryNative()) return;
 
       // 1 ─ ask for the screen (the browser may show its own picker the first time)
       let stream;

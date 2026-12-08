@@ -23,6 +23,7 @@ use std::os::windows::process::CommandExt;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
+mod recorder; // native screen recorder: Windows Graphics Capture + Media Foundation H.264 (Windows)
 mod vscode_sync; // follows the VS Code window of the connected project (Windows)
 
 const FIRST_PORT: u16 = 8081;
@@ -1281,7 +1282,17 @@ pub fn run() {
             floating_config,
             exit_floating,
             vscode_sync_start,
-            vscode_sync_stop
+            vscode_sync_stop,
+            recorder::rec_native_probe,
+            recorder::rec_native_bench,
+            recorder::rec_native_prepare,
+            recorder::rec_native_layout,
+            recorder::rec_native_rect,
+            recorder::rec_native_begin,
+            recorder::rec_native_stats,
+            recorder::rec_native_stop,
+            recorder::rec_native_cancel,
+            recorder::rec_reveal
         ])
         .build(tauri::generate_context!())
         .expect("error while building AppPeek")
