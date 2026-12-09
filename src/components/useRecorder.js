@@ -276,16 +276,19 @@ function reportText(rep, adjust, cursorNote, rung) {
   }
   lines.push(
     rep.hardware
-      ? `Encoder: ${rep.encoder} (fast, uses the graphics chip)`
-      : "Encoder: software (slow on older PCs)",
+      ? `Encoder: ${rep.encoder} (hardware, verified by a test encode)`
+      : "Encoder: software (slower on older PCs)",
   );
-  const hwNote = rep.notes?.find((n) => /hardware/i.test(n));
-  if (!rep.hardware && hwNote)
-    lines.push(
-      /0x8007007E/i.test(hwNote)
-        ? "Tip: the Intel graphics driver on this PC is missing its video encoder file. Reinstalling the Intel graphics driver can make recording much faster."
-        : "A hardware video encoder was found but could not start, so the slower software encoder was used.",
-    );
+  if (!rep.hardware) {
+    const why = {
+      available: "The hardware encoder passed its test but could not start for this recording, so the software encoder was used.",
+      "registered-unavailable": "A hardware encoder is installed but Windows could not start it, so the software encoder was used.",
+      "verification-failed": "The hardware encoder started but its test encode failed, so the software encoder was used.",
+      "not-detected": "No hardware video encoder was found on this PC, so the software encoder was used.",
+    }[rep.hwStatus];
+    if (why) lines.push(why);
+    if (rep.hwDetail && rep.hwStatus !== "not-detected") lines.push(`Details: ${rep.hwDetail}`);
+  }
   lines.push(`Folder: ${rep.path}`);
   if (cursorNote) lines.push(cursorNote.replace(/^ · /, ""));
   return lines.join("\n");
@@ -488,35 +491,52 @@ const RUNGS = [
   [1080, 60],
 ];
 const DEFAULT_RUNG = 4;
-const AUTO_KEY = "mobilelab.recauto.v2";
-const readAuto = () => {
+const AUTO_KEY = "mobilelab.recauto.v3";
+
+// Hardware (Intel Quick Sync / NVENC / AMD) encoder status, checked once by the native engine with a real test encode.
+// status: available | registered-unavailable | not-detected | verification-failed | not-checked
+let hwP = null;
+export function hwStatus() {
+  if (!hwP) {
+    hwP = (
+      window.__TAURI_INTERNALS__
+        ? invoke("rec_native_hw_status", { force: false })
+        : Promise.resolve({ status: "not-detected", detail: "" })
+    ).catch(() => ({ status: "not-checked", detail: "" }));
+  }
+  return hwP;
+}
+
+// The remembered setting only counts for the hardware situation it was measured in (a new driver = test again).
+const readAuto = (hw) => {
   try {
-    const r = JSON.parse(localStorage.getItem(AUTO_KEY) || "null")?.rung;
-    return Number.isInteger(r) && r >= 0 && r < RUNGS.length ? r : null;
+    const v = JSON.parse(localStorage.getItem(AUTO_KEY) || "null");
+    return Number.isInteger(v?.rung) && v.rung >= 0 && v.rung < RUNGS.length && v.hw === hw ? v.rung : null;
   } catch {
     return null;
   }
 };
-const writeAuto = (rung) => {
+const writeAuto = (rung, hw) => {
   try {
-    localStorage.setItem(AUTO_KEY, JSON.stringify({ rung }));
+    localStorage.setItem(AUTO_KEY, JSON.stringify({ rung, hw }));
   } catch {
     /* remembered only as a convenience */
   }
 };
 // A recording that still came out choppy: use one lighter step from now on.
-function demoteAuto() {
-  const r = readAuto();
-  if (r !== null) writeAuto(Math.max(0, r - 1));
+function demoteAuto(hw) {
+  const r = readAuto(hw);
+  if (r !== null) writeAuto(Math.max(0, r - 1), hw);
 }
 
 let autoP = null;
 // Tests this PC once (about a second per step), remembers the answer, and returns the best setting it can keep smooth.
 export function chooseAuto(cfg = REC_DEFAULTS) {
-  const stored = readAuto();
-  if (stored !== null) return Promise.resolve(RUNGS[stored].concat(stored));
   if (!autoP) {
     autoP = (async () => {
+      const hw = (await hwStatus()).status;
+      const stored = readAuto(hw);
+      if (stored !== null) return RUNGS[stored].concat(stored);
       if (!(await nativeProbe()).available) return RUNGS[DEFAULT_RUNG].concat(DEFAULT_RUNG);
       const ok = async (i) => {
         const z = sizing({ ...cfg, size: RUNGS[i][0] }, 430, 932, null, true);
@@ -529,7 +549,7 @@ export function chooseAuto(cfg = REC_DEFAULTS) {
         i--;
         while (i > 0 && !(await ok(i))) i--;
       }
-      writeAuto(i);
+      writeAuto(i, hw);
       return RUNGS[i].concat(i);
     })().finally(() => (autoP = null));
   }
@@ -714,7 +734,7 @@ export async function autoTune(onStep) {
 // returns a function that puts everything back, called when the recording ends or is cancelled.
 export function useRecorder({ getTarget, prepare }) {
   useEffect(() => {
-    const t = setTimeout(() => chooseAuto().catch(() => {}), 4000);
+    const t = setTimeout(() => hwStatus().then(() => chooseAuto()).catch(() => {}), 4000);
     return () => clearTimeout(t);
   }, []);
   const targetRef = useRef(getTarget);
@@ -925,7 +945,7 @@ export function useRecorder({ getTarget, prepare }) {
           s.nativeDone = true;
           const note = s.cursorNote;
           teardown();
-          if (rep && !rep.sustained) demoteAuto();
+          if (rep && !rep.sustained) demoteAuto(rep.hwStatus);
           if (rep) say(rep.sustained ? "ok" : "bad", reportText(rep, adjust, note, aRung), 30000);
           else say("bad", plainError(error));
           setState("idle");

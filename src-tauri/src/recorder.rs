@@ -27,6 +27,24 @@ pub struct Probe {
     pub reason: String,
 }
 
+// What AppPeek knows about the hardware (Intel Quick Sync, NVENC, AMD) H.264 encoder on this PC.
+// status: "available" (verified by a real test encode) | "registered-unavailable" (listed by Windows but cannot be started)
+//       | "not-detected" (none listed) | "verification-failed" (started, but the test encode failed) | "not-checked"
+#[derive(Serialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct HwReport {
+    pub status: String,
+    pub detail: String,
+    pub encoder: String,
+    pub clsid: String,
+    pub dll_registered: String,
+    pub dll_actual: String,
+    pub method: String, // "windows" (normal registration) or "driver-folder" (registration outdated; loaded from the driver's own folder)
+    pub needs_d3d: bool,
+    pub intel: bool,
+    pub registered: Vec<String>,
+}
+
 #[derive(Serialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PrepareInfo {
@@ -100,6 +118,8 @@ pub struct Report {
     pub hardware: bool,
     pub bitrate_target: u32,
     pub sustained: bool,
+    pub hw_status: String,
+    pub hw_detail: String,
     pub convert_ms: f64,
     pub encode_ms: f64,
     pub notes: Vec<String>,
@@ -117,6 +137,14 @@ pub async fn rec_native_probe() -> Probe {
             reason: "probe crashed".into(),
             ..Default::default()
         })
+}
+
+#[cfg(windows)]
+#[tauri::command]
+pub async fn rec_native_hw_status(force: Option<bool>) -> HwReport {
+    tauri::async_runtime::spawn_blocking(move || win::hw_status(force.unwrap_or(false)))
+        .await
+        .unwrap_or_default()
 }
 
 #[cfg(windows)]
@@ -212,6 +240,15 @@ pub fn rec_reveal(path: String) {
 pub async fn rec_native_probe() -> Probe {
     Probe {
         reason: "native recording is Windows only".into(),
+        ..Default::default()
+    }
+}
+#[cfg(not(windows))]
+#[tauri::command]
+pub async fn rec_native_hw_status(_force: Option<bool>) -> HwReport {
+    HwReport {
+        status: "not-detected".into(),
+        detail: "Hardware encoding is only used on Windows.".into(),
         ..Default::default()
     }
 }
@@ -553,7 +590,7 @@ mod px {
 #[allow(dead_code)]
 mod win {
     use super::px::{bgra_to_nv12, compose, Layout, Resizer};
-    use super::{BenchResult, Inspect, PrepareInfo, Probe, RectArg, Report, Stats};
+    use super::{BenchResult, HwReport, Inspect, PrepareInfo, Probe, RectArg, Report, Stats};
     use std::{
         ffi::c_void,
         io::{Read, Seek, SeekFrom},
@@ -567,7 +604,7 @@ mod win {
         time::{Duration, Instant},
     };
     use windows::{
-        core::{factory, Error, IInspectable, Interface, GUID, PCWSTR, PWSTR},
+        core::{factory, s, Error, IInspectable, IUnknown, Interface, GUID, HRESULT, PCWSTR, PWSTR},
         Foundation::TypedEventHandler,
         Graphics::{
             Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession},
@@ -584,7 +621,9 @@ mod win {
             },
             Media::{timeBeginPeriod, timeEndPeriod, MediaFoundation::*},
             System::{
-                Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED},
+                Com::{CoInitializeEx, CoTaskMemFree, IClassFactory, COINIT_MULTITHREADED},
+                LibraryLoader::{GetProcAddress, LoadLibraryExW, SetDllDirectoryW, LOAD_WITH_ALTERED_SEARCH_PATH},
+                Registry::{RegGetValueW, HKEY_CLASSES_ROOT, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ},
                 SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
                 Variant::{VARIANT, VT_UI4},
                 Threading::{GetCurrentThread, GetSystemTimes, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL},
@@ -1111,6 +1150,7 @@ mod win {
         info: EncInfo,
         _d3d: Option<(ID3D11Device, IMFDXGIDeviceManager)>,
         mft: Option<Mft>, // set when we drive the hardware encoder ourselves
+        _dll: Option<DllDirGuard>, // keeps the driver folder on the DLL search path while the encoder lives (dropped last)
     }
 
     unsafe fn set_u64(t: &IMFMediaType, key: &GUID, a: u32, b: u32) -> WResult<()> {
@@ -1254,6 +1294,358 @@ mod win {
             CoTaskMemFree(Some(acts as *const c_void));
         }
         v
+    }
+
+    /* ───────── finding, starting and verifying the hardware encoder ─────────
+       Windows can list a hardware encoder whose registration is outdated (here: it points to a folder that no longer
+       exists while the real files sit in the driver store). We never edit the registry or copy files. We read the
+       registration, find the real file, load it from there and add its folder to THIS process's DLL search path
+       only while the encoder is in use. Hardware is reported as available only after a real test encode worked. */
+
+    fn wide_os(s: &std::ffi::OsStr) -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn guid_text(g: &GUID) -> String {
+        format!(
+            "{{{:08X}-{:04X}-{:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+            g.data1, g.data2, g.data3, g.data4[0], g.data4[1], g.data4[2], g.data4[3], g.data4[4], g.data4[5], g.data4[6], g.data4[7]
+        )
+    }
+
+    unsafe fn act_name(a: &IMFActivate) -> String {
+        let mut s = PWSTR::null();
+        let mut len = 0u32;
+        if a.GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut s, &mut len).is_ok() && !s.is_null() {
+            let n = s.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(s.0 as *const c_void));
+            return n;
+        }
+        "hardware H.264 encoder".into()
+    }
+
+    unsafe fn act_clsid(a: &IMFActivate) -> Option<GUID> {
+        a.GetGUID(&MFT_TRANSFORM_CLSID_Attribute).ok()
+    }
+
+    // The DLL Windows has registered for a class (read only; 64-bit registry view of this process).
+    fn registered_dll(clsid: &GUID) -> Option<PathBuf> {
+        unsafe {
+            let key = format!("CLSID\\{}\\InprocServer32", guid_text(clsid));
+            let k: Vec<u16> = key.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut buf = vec![0u16; 1024];
+            let mut len = (buf.len() * 2) as u32;
+            let r = RegGetValueW(
+                HKEY_CLASSES_ROOT,
+                PCWSTR(k.as_ptr()),
+                PCWSTR::null(),
+                RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+                None,
+                Some(buf.as_mut_ptr() as *mut c_void),
+                Some(&mut len),
+            );
+            if r.0 != 0 {
+                return None;
+            }
+            let n = (len as usize / 2).saturating_sub(1).min(buf.len());
+            let s = String::from_utf16_lossy(&buf[..n]);
+            if s.trim().is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(s))
+            }
+        }
+    }
+
+    // Looks for `file` in every driver folder of the Windows driver store (no folder name or version is assumed).
+    // If several drivers ship it, the most recently written copy wins.
+    fn find_in_driverstore(file: &str) -> Option<PathBuf> {
+        let root = PathBuf::from(std::env::var_os("SystemRoot").or_else(|| std::env::var_os("windir"))?)
+            .join("System32")
+            .join("DriverStore")
+            .join("FileRepository");
+        let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+        for d in std::fs::read_dir(&root).ok()?.flatten() {
+            let p = d.path().join(file);
+            if let Ok(md) = std::fs::metadata(&p) {
+                let t = md.modified().unwrap_or(std::time::UNIX_EPOCH);
+                if best.as_ref().map_or(true, |b| t > b.0) {
+                    best = Some((t, p));
+                }
+            }
+        }
+        best.map(|b| b.1)
+    }
+
+    fn mtime_text(p: &Path) -> String {
+        std::fs::metadata(p)
+            .and_then(|m| m.modified())
+            .map(|t| format!("{:?}", t))
+            .unwrap_or_default()
+    }
+
+    // Adds a folder to this process's DLL search path and removes it again when the last user is gone.
+    static DLLDIR_USERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    struct DllDirGuard;
+    impl DllDirGuard {
+        fn set(dir: &Path) -> DllDirGuard {
+            let w = wide_os(dir.as_os_str());
+            unsafe {
+                let _ = SetDllDirectoryW(PCWSTR(w.as_ptr()));
+            }
+            DLLDIR_USERS.fetch_add(1, SeqCst);
+            DllDirGuard
+        }
+    }
+    impl Drop for DllDirGuard {
+        fn drop(&mut self) {
+            if DLLDIR_USERS.fetch_sub(1, SeqCst) == 1 {
+                unsafe {
+                    let _ = SetDllDirectoryW(PCWSTR::null());
+                }
+            }
+        }
+    }
+
+    // Plain COM: load the DLL, ask it for its class factory, create the encoder (IMFTransform).
+    unsafe fn create_from_dll(path: &Path, clsid: &GUID) -> WResult<IMFTransform> {
+        type GetClassObject = unsafe extern "system" fn(*const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
+        let w = wide_os(path.as_os_str());
+        let h = LoadLibraryExW(PCWSTR(w.as_ptr()), None, LOAD_WITH_ALTERED_SEARCH_PATH).map_err(|e| ctx("load encoder file", e))?;
+        let f = GetProcAddress(h, s!("DllGetClassObject")).ok_or_else(|| err("the encoder file has no DllGetClassObject"))?;
+        let f: GetClassObject = std::mem::transmute(f);
+        let mut cf: *mut c_void = std::ptr::null_mut();
+        f(clsid, &IClassFactory::IID, &mut cf).ok().map_err(|e| ctx("get class factory", e))?;
+        let factory = IClassFactory::from_raw(cf);
+        factory
+            .CreateInstance::<_, IMFTransform>(None::<&IUnknown>)
+            .map_err(|e| ctx("create encoder", e))
+    }
+
+    struct Created {
+        xf: IMFTransform,
+        dll: Option<DllDirGuard>,
+        method: &'static str,
+        dll_path: String,
+    }
+
+    // Starts the encoder: normally through its Windows registration, otherwise from the real file in the driver store.
+    unsafe fn create_xf(act: &IMFActivate, clsid: &GUID) -> Result<Created, String> {
+        let reg = registered_dll(clsid);
+        let first = match act.ActivateObject::<IMFTransform>() {
+            Ok(xf) => {
+                return Ok(Created {
+                    xf,
+                    dll: None,
+                    method: "windows",
+                    dll_path: reg.map(|p| p.display().to_string()).unwrap_or_default(),
+                })
+            }
+            Err(e) => ctx("start via Windows registration", e).message(),
+        };
+        let file = reg
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "mfx_mft_h264ve_64.dll".to_string());
+        let mut cands: Vec<PathBuf> = Vec::new();
+        if let Some(p) = &reg {
+            if p.exists() {
+                cands.push(p.clone());
+            }
+        }
+        if let Some(p) = find_in_driverstore(&file) {
+            if !cands.contains(&p) {
+                cands.push(p);
+            }
+        }
+        if cands.is_empty() {
+            return Err(format!(
+                "{}. The registered file ({}) does not exist and no copy of {} was found in the driver store",
+                first,
+                reg.map(|p| p.display().to_string()).unwrap_or_else(|| "none".into()),
+                file
+            ));
+        }
+        let mut last = first.clone();
+        for p in cands {
+            let guard = DllDirGuard::set(p.parent().unwrap_or_else(|| Path::new("")));
+            match create_from_dll(&p, clsid) {
+                Ok(xf) => {
+                    return Ok(Created { xf, dll: Some(guard), method: "driver-folder", dll_path: p.display().to_string() });
+                }
+                Err(e) => last = format!("{} | {}", first, e.message()),
+            }
+        }
+        Err(last)
+    }
+
+    static HW_CACHE: Mutex<Option<(String, HwReport)>> = Mutex::new(None);
+
+    pub fn hw_cached() -> HwReport {
+        HW_CACHE
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, r)| r.clone())
+            .unwrap_or_else(|| HwReport { status: "not-checked".into(), ..Default::default() })
+    }
+
+    // A real, small encode: 30 moving frames at 640x360 → MP4 → read back and checked.
+    fn test_encode(c: Created, name: &str, with_mgr: bool) -> Result<(), String> {
+        let (w, h, fps) = (640u32, 360u32, 30u32);
+        let path = std::env::temp_dir().join(format!("apppeek-qsv-test-{}.mp4", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let result = (|| -> Result<(), String> {
+            let enc = unsafe { Encoder::from_xf(c.xf, name.to_string(), &path, w, h, fps, 4_000_000, with_mgr, c.dll) }
+                .map_err(|e| e.message())?;
+            let (wu, hu) = (w as usize, h as usize);
+            let mut nv12 = vec![128u8; wu * hu * 3 / 2];
+            for n in 0..30usize {
+                for y in 0..hu {
+                    for x in 0..wu {
+                        nv12[y * wu + x] = (16 + ((x + y + n * 6) % 220)) as u8; // moving gradient: real work for the encoder
+                    }
+                }
+                enc.write(&nv12, (n as i64) * 10_000_000 / fps as i64, 10_000_000 / fps as i64)
+                    .map_err(|e| ctx("encode a frame", e).message())?;
+            }
+            enc.finish().map_err(|e| ctx("finish the test file", e).message())?;
+            match inspect_mp4(&path) {
+                Some(i) if i.width == w && i.height == h && i.frames >= 25 => Ok(()),
+                Some(i) => Err(format!("the test file was not valid ({}x{}, {} frames)", i.width, i.height, i.frames)),
+                None => Err("the test file could not be read back".into()),
+            }
+        })();
+        let _ = std::fs::remove_file(&path);
+        result
+    }
+
+    // The capability check. Cached; refreshed only when the registered encoders or the files behind them change.
+    pub fn hw_status(force: bool) -> HwReport {
+        co_init();
+        unsafe {
+            let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
+        }
+        let r = hw_status_inner(force);
+        unsafe {
+            let _ = MFShutdown();
+        }
+        r
+    }
+
+    fn hw_status_inner(force: bool) -> HwReport {
+        let acts = unsafe { hw_activates() };
+        if acts.is_empty() {
+            let r = HwReport {
+                status: "not-detected".into(),
+                detail: "Windows lists no hardware H.264 encoder on this PC, so the software encoder is used.".into(),
+                ..Default::default()
+            };
+            *HW_CACHE.lock().unwrap() = Some(("none".into(), r.clone()));
+            return r;
+        }
+        let infos: Vec<(IMFActivate, String, Option<GUID>)> = acts
+            .into_iter()
+            .map(|a| {
+                let n = unsafe { act_name(&a) };
+                let c = unsafe { act_clsid(&a) };
+                (a, n, c)
+            })
+            .collect();
+        let registered: Vec<String> = infos.iter().map(|i| i.1.clone()).collect();
+        // what the cache depends on: the encoders, their registration and the files behind it
+        let mut key = String::new();
+        for (_, n, c) in &infos {
+            key.push_str(n);
+            if let Some(c) = c {
+                key.push_str(&guid_text(c));
+                if let Some(p) = registered_dll(c) {
+                    key.push_str(&p.display().to_string());
+                    key.push_str(&mtime_text(&p));
+                    if let Some(f) = p.file_name().map(|f| f.to_string_lossy().into_owned()) {
+                        if let Some(d) = find_in_driverstore(&f) {
+                            key.push_str(&d.display().to_string());
+                            key.push_str(&mtime_text(&d));
+                        }
+                    }
+                }
+            }
+        }
+        if !force {
+            if let Some((k, r)) = HW_CACHE.lock().unwrap().as_ref() {
+                if *k == key {
+                    return r.clone();
+                }
+            }
+        }
+
+        let mut start_errs: Vec<String> = Vec::new();
+        let mut encode_errs: Vec<String> = Vec::new();
+        let mut verdict: Option<HwReport> = None;
+        'all: for (act, name, clsid) in &infos {
+            let Some(clsid) = clsid else { continue };
+            let intel = {
+                let n = name.to_lowercase();
+                n.contains("intel") || n.contains("quick sync")
+            };
+            for with_mgr in [false, true] {
+                let created = match unsafe { create_xf(act, clsid) } {
+                    Ok(c) => c,
+                    Err(e) => {
+                        start_errs.push(format!("{}: {}", name, e));
+                        break;
+                    }
+                };
+                let (method, dll_actual) = (created.method, created.dll_path.clone());
+                match test_encode(created, name, with_mgr) {
+                    Ok(()) => {
+                        verdict = Some(HwReport {
+                            status: "available".into(),
+                            detail: format!(
+                                "{} was verified with a real test encode{}.",
+                                name,
+                                if method == "driver-folder" {
+                                    " (its Windows registration is outdated, so AppPeek started it from the driver's own folder)"
+                                } else {
+                                    ""
+                                }
+                            ),
+                            encoder: name.clone(),
+                            clsid: guid_text(clsid),
+                            dll_registered: registered_dll(clsid).map(|p| p.display().to_string()).unwrap_or_default(),
+                            dll_actual,
+                            method: method.into(),
+                            needs_d3d: with_mgr,
+                            intel,
+                            registered: registered.clone(),
+                        });
+                        break 'all;
+                    }
+                    Err(e) => encode_errs.push(format!("{}{}: {}", name, if with_mgr { " (with graphics device)" } else { "" }, e)),
+                }
+            }
+        }
+        let report = verdict.unwrap_or_else(|| {
+            if !encode_errs.is_empty() {
+                HwReport {
+                    status: "verification-failed".into(),
+                    detail: format!("The hardware encoder started, but a test encode failed ({}). The software encoder is used.", encode_errs.join(" | ")),
+                    registered: registered.clone(),
+                    ..Default::default()
+                }
+            } else {
+                HwReport {
+                    status: "registered-unavailable".into(),
+                    detail: format!("Windows lists a hardware encoder ({}) but it could not be started ({}). The software encoder is used.", registered.join(", "), start_errs.join(" | ")),
+                    registered: registered.clone(),
+                    ..Default::default()
+                }
+            }
+        });
+        *HW_CACHE.lock().unwrap() = Some((key, report.clone()));
+        report
     }
 
     impl Mft {
@@ -1410,28 +1802,12 @@ mod win {
                     note: String::new(),
                 };
                 writer.BeginWriting()?;
-                Ok(Encoder { writer, stream, info, _d3d: d3d, mft: None })
+                Ok(Encoder { writer, stream, info, _d3d: d3d, mft: None, _dll: None })
             }
         }
 
-        // Drive the first working hardware encoder ourselves; the MP4 writer only receives finished H.264.
-        fn open_direct(path: &Path, w: u32, h: u32, fps: u32, bitrate: u32, with_mgr: bool, why: &mut Vec<String>) -> WResult<Encoder> {
-            unsafe {
-                for act in hw_activates() {
-                    match Self::try_direct(&act, path, w, h, fps, bitrate, with_mgr) {
-                        Ok(e) => return Ok(e),
-                        Err(e) => {
-                            why.push(e.message());
-                            let _ = std::fs::remove_file(path);
-                        }
-                    }
-                }
-                Err(err("no hardware encoder could be started"))
-            }
-        }
-
-        unsafe fn try_direct(act: &IMFActivate, path: &Path, w: u32, h: u32, fps: u32, bitrate: u32, with_mgr: bool) -> WResult<Encoder> {
-            let xf: IMFTransform = act.ActivateObject().map_err(|e| ctx("start encoder", e))?;
+        // Drives an already created hardware encoder; the MP4 writer only receives the finished H.264.
+        unsafe fn from_xf(xf: IMFTransform, name: String, path: &Path, w: u32, h: u32, fps: u32, bitrate: u32, with_mgr: bool, dll: Option<DllDirGuard>) -> WResult<Encoder> {
             if let Ok(a) = xf.GetAttributes() {
                 let _ = a.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1);
                 let _ = a.SetUINT32(&MF_LOW_LATENCY, 1);
@@ -1472,13 +1848,6 @@ mod win {
                 let _ = codec.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &var_u32(0)); // no B-frames: simple, in-order timestamps
                 let _ = codec.SetValue(&CODECAPI_AVEncMPVGOPSize, &var_u32(fps)); // a keyframe every second
             }
-            let mut name = String::from("hardware H.264 encoder");
-            let mut sname = PWSTR::null();
-            let mut len = 0u32;
-            if act.GetAllocatedString(&MFT_FRIENDLY_NAME_Attribute, &mut sname, &mut len).is_ok() && !sname.is_null() {
-                name = sname.to_string().unwrap_or(name);
-                CoTaskMemFree(Some(sname.0 as *const c_void));
-            }
             let gen: IMFMediaEventGenerator = xf.cast().map_err(|e| ctx("event interface", e))?;
             let si = xf.GetOutputStreamInfo(0).map_err(|e| ctx("stream info", e))?;
             let provides = si.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
@@ -1504,6 +1873,7 @@ mod win {
                 info: EncInfo { name, hardware: true, note: String::new() },
                 _d3d: d3d,
                 mft: Some(Mft { xf, gen, provides, out_size: si.cbSize }),
+                _dll: dll,
             })
         }
 
@@ -1536,47 +1906,55 @@ mod win {
         }
     }
 
-    // Hardware first (plain, then with a Direct3D device manager, each with the full and the bare-bones media type);
-    // software only when Windows will not use the hardware. Software uses Baseline, the cheapest profile.
+    // Hardware only when it has been VERIFIED (see hw_status); otherwise, or if it fails to start now, the software
+    // encoder (Baseline, the cheapest profile) records exactly as before.
     fn open_best(path: &Path, w: u32, h: u32, fps: u32, bitrate: u32, allow_hw: bool) -> WResult<Encoder> {
         let mut note = String::new();
         if allow_hw {
-            let hw_list = unsafe { hw_encoders() };
-            if hw_list.is_empty() {
-                note = "No hardware video encoder was found on this PC.".into();
+            let rep = hw_status(false);
+            if rep.status == "available" {
+                match open_verified(path, w, h, fps, bitrate, &rep) {
+                    Ok(e) => return Ok(e),
+                    Err(why) => {
+                        let _ = std::fs::remove_file(path);
+                        note = format!("The hardware encoder passed its test earlier but did not start for this recording ({}).", why);
+                    }
+                }
             } else {
+                note = rep.detail.clone();
+            }
+            // Windows' own file writer can still use a hardware encoder on PCs where its registration is fine
+            if rep.status != "not-detected" && rep.status != "registered-unavailable" {
                 for lite in [false, true] {
                     for mode in [Mode::Hardware, Mode::HardwareD3d] {
                         let opt = Opt { lite, baseline: false };
                         match Encoder::open(path, w, h, fps, bitrate, mode, opt) {
                             Ok(e) if e.info.hardware => return Ok(e),
-                            Ok(e) => drop(e), // Windows quietly chose software: release the file, try the next way
+                            Ok(e) => drop(e),
                             Err(_) => {}
                         }
                         let _ = std::fs::remove_file(path);
                     }
                 }
-                // Windows' file writer will not use it: drive the hardware encoder ourselves
-                let mut why: Vec<String> = Vec::new();
-                for with_mgr in [false, true] {
-                    match Encoder::open_direct(path, w, h, fps, bitrate, with_mgr, &mut why) {
-                        Ok(e) => return Ok(e),
-                        Err(_) => {
-                            let _ = std::fs::remove_file(path);
-                        }
-                    }
-                }
-                why.dedup();
-                note = format!(
-                    "The hardware encoder ({}) would not start. Reason: {}",
-                    hw_list.join(", "),
-                    why.iter().take(2).cloned().collect::<Vec<_>>().join(" | ")
-                );
             }
         }
         let mut e = Encoder::open(path, w, h, fps, bitrate, Mode::Software, Opt { lite: false, baseline: true })?;
         e.info.note = note;
         Ok(e)
+    }
+
+    fn open_verified(path: &Path, w: u32, h: u32, fps: u32, bitrate: u32, rep: &HwReport) -> Result<Encoder, String> {
+        unsafe {
+            for act in hw_activates() {
+                let Some(clsid) = act_clsid(&act) else { continue };
+                if guid_text(&clsid) != rep.clsid {
+                    continue;
+                }
+                let c = create_xf(&act, &clsid)?;
+                return Encoder::from_xf(c.xf, rep.encoder.clone(), path, w, h, fps, bitrate, rep.needs_d3d, c.dll).map_err(|e| e.message());
+            }
+        }
+        Err("the verified encoder is no longer listed".into())
     }
 
     fn cores() -> usize {
@@ -2263,6 +2641,8 @@ mod win {
             hardware: done.enc.hardware,
             bitrate_target: e.meta.bitrate,
             sustained,
+            hw_status: hw_cached().status,
+            hw_detail: hw_cached().detail,
             convert_ms: sh.conv_ns.load(Relaxed) as f64 / 1e6 / sh.enc_written.load(Relaxed).max(1) as f64,
             encode_ms: sh.write_ns.load(Relaxed) as f64 / 1e6 / sh.enc_written.load(Relaxed).max(1) as f64,
             notes,

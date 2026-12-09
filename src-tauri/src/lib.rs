@@ -1284,6 +1284,7 @@ pub fn run() {
             vscode_sync_start,
             vscode_sync_stop,
             recorder::rec_native_probe,
+            recorder::rec_native_hw_status,
             recorder::rec_native_bench,
             recorder::rec_native_prepare,
             recorder::rec_native_layout,
