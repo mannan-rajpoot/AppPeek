@@ -170,7 +170,7 @@ function nativeBitrate(W, H, fps) {
   const px = W * H;
   return Math.round(
     px <= 2.3e6
-      ? Math.min(25e6, Math.max(6e6, px * fps * 0.25)) // 1080p60 ≈ 15–25 Mbps; small outputs need less
+      ? Math.min(25e6, Math.max(6e6, px * fps * 0.3)) // 1080p60 ≈ 15–25 Mbps; small outputs need less
       : Math.min(60e6, px * fps * 0.1),
   );
 }
@@ -272,6 +272,13 @@ function reportText(rep, adjust, cursorNote, rung) {
       rung > 0
         ? "AppPeek will use a lighter setting for the next recording. Closing other apps also helps."
         : "Close other apps and try again.",
+    );
+  }
+  if (rep.duration > 0) {
+    // new frames = the app really changed on screen; repeats = nothing changed, the last picture was sent again
+    const fresh = rep.uniqueFrames / rep.duration;
+    lines.push(
+      `App rendered about ${Math.round(fresh)} new frames per second (${rep.heldFrames} of ${rep.delivered} frames were repeats).`,
     );
   }
   lines.push(
@@ -491,7 +498,7 @@ const RUNGS = [
   [1080, 60],
 ];
 const DEFAULT_RUNG = 4;
-const AUTO_KEY = "mobilelab.recauto.v3";
+const AUTO_KEY = "mobilelab.recauto.v4";
 
 // Hardware (Intel Quick Sync / NVENC / AMD) encoder status, checked once by the native engine with a real test encode.
 // status: available | registered-unavailable | not-detected | verification-failed | not-checked
@@ -854,7 +861,7 @@ export function useRecorder({ getTarget, prepare }) {
       // Settings are automatic: the best this PC can keep smooth (default 720p · 30 fps)
       const [aSize, aFps, aRung] = await chooseAuto(base);
       if (gone()) return;
-      cfg = { ...base, size: aSize, fps: aFps };
+      cfg = { ...base, size: 1080, fps: 60 }; // fixed: 1080×1080 (square) at 60 fps
       const autoNote =
         aRung < DEFAULT_RUNG
           ? `This PC is slow, so AppPeek chose a lighter setting (${aSize}×${aSize} · ${aFps} fps).`

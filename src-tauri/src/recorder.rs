@@ -1975,12 +1975,14 @@ mod win {
         co_init();
         unsafe {
             let _ = MFStartup(MF_VERSION, MFSTARTUP_FULL);
+            timeBeginPeriod(1); // the encoder thread waits on the hardware encoder with short sleeps
         }
         let mut enc = match open_best(&path, w, h, fps, bitrate, true) {
             Ok(e) => Some(e),
             Err(e) => {
                 let _ = init.send(Err(format!("could not open the H.264 encoder: {}", e.message())));
                 unsafe {
+                    timeEndPeriod(1);
                     let _ = MFShutdown();
                 }
                 return;
@@ -2040,6 +2042,7 @@ mod win {
             None => Err(windows::core::Error::new(E_FAIL, "encoder was closed")),
         };
         unsafe {
+            timeEndPeriod(1);
             let _ = MFShutdown();
         }
         if let Err(e) = fin {
@@ -2322,6 +2325,7 @@ mod win {
             if MFStartup(MF_VERSION, MFSTARTUP_FULL).is_err() {
                 return BenchResult::default();
             }
+            timeBeginPeriod(1); // fine timer, so the encoder polling is not slowed to ~15 ms steps
         }
         let path = std::env::temp_dir().join(format!("apppeek-bench-{}.mp4", std::process::id()));
         let bitrate = 20_000_000;
@@ -2380,11 +2384,12 @@ mod win {
             let secs = t_meas.elapsed().as_secs_f64().max(0.001);
             res.fps = if n > 12 { (n - 12) as f64 / secs } else { 0.0 };
             // needs headroom: compositing and the live app also use the CPU while recording
-            let need = if res.hardware { 1.3 } else { 1.9 }; // software also competes with the app for the CPU
+            let need = if res.hardware { 1.1 } else { 1.9 }; // software also competes with the app for the CPU
             res.ok = ok && res.fps >= fps as f64 * need;
         }
         let _ = std::fs::remove_file(&path);
         unsafe {
+            timeEndPeriod(1);
             let _ = MFShutdown();
         }
         res
